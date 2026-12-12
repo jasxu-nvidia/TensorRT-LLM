@@ -86,6 +86,7 @@ class KimiK3DSAHybridCacheManager(KdaMidchunkCacheMixin, K31HybridCacheManager):
     # Read by ``is_dsa_cache_manager``: the DSA backend and metadata may use
     # this manager's indexer K-cache and primary-pool page mapping.
     provides_dsa_indexer_k_cache = True
+    _supports_periodic_conversation_snapshots = True
 
     @override
     def __init__(

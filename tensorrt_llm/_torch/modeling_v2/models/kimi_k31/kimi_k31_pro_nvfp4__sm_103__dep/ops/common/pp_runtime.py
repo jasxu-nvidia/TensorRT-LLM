@@ -334,6 +334,8 @@ def _agree_pp_context_reuse(scheduler, batch, dist) -> None:
     """Release a fresh admission everywhere if any stage could not claim its recurrent state."""
     reuse_ids = getattr(batch, "_k31_reused_ctx", ())
     if not reuse_ids:
+        if batch.context_requests or batch.encoder_requests or batch.generation_requests:
+            scheduler._k31_pp_sync_refusals = 0
         return
     chunks = batch._k31_ctx_chunks
     requests = batch.context_requests
@@ -344,26 +346,64 @@ def _agree_pp_context_reuse(scheduler, batch, dist) -> None:
         if req.request_id in reuse_ids
         and (req.request_id in refused or req.context_current_position != chunks[req.request_id][0])
     ]
+    kv_mgr = getattr(scheduler, "kv_cache_manager", None)
+    async_mgr = getattr(scheduler, "_async_transfer_manager", None)
+    retiring_probe = getattr(scheduler, "_retiring_gen_receives_probe", None)
+    local_deferred = bool(
+        (kv_mgr is not None and getattr(kv_mgr, "has_pending_preemption", lambda: False)())
+        or (
+            async_mgr is not None
+            and getattr(async_mgr, "has_any_inflight_requests", lambda: False)()
+        )
+        or (callable(retiring_probe) and bool(retiring_probe()))
+    )
     # One fixed-size reduction per group of fresh admissions. Each position
-    # in the buffer is identified by the Stage-0 schedule on every rank.
+    # in the buffer is identified by the Stage-0 schedule on every rank; the
+    # trailing flag agrees across PP stages on whether any stage has deferred
+    # reclaim so `_k31_pp_sync_refusals` and `batch.failed_requests` stay
+    # strictly identical on every PP stage.
     comm = getattr(dist, "pp_comm", None)
     if comm is None:
-        retry = {rid for ids in dist.pp_allgather(misses) for rid in ids}
+        all_misses = dist.pp_allgather(misses)
+        retry = {rid for ids in all_misses for rid in ids}
+        any_deferred = None
     else:
         from mpi4py import MPI
 
-        rejected = np.fromiter((rid in misses for rid in reuse_ids), dtype=np.uint8)
-        comm.Allreduce(MPI.IN_PLACE, rejected, op=MPI.MAX)
-        retry = {rid for rid, failed in zip(reuse_ids, rejected) if failed}
+        buf = np.empty(len(reuse_ids) + 1, dtype=np.uint8)
+        for i, rid in enumerate(reuse_ids):
+            buf[i] = 1 if rid in misses else 0
+        buf[-1] = 1 if local_deferred else 0
+        comm.Allreduce(MPI.IN_PLACE, buf, op=MPI.MAX)
+        retry = {rid for rid, failed in zip(reuse_ids, buf[:-1]) if failed}
+        any_deferred = bool(buf[-1])
     if retry:
-        for req in requests:
-            if req.request_id in retry:
-                scheduler.release_context_admission(req)
-                req._k31_pp_recompute_prefix = chunks[req.request_id][0] > 0
-        batch.reset_context_requests([req for req in requests if req.request_id not in retry])
+        rejected_reqs = [req for req in requests if req.request_id in retry]
+        for req in rejected_reqs:
+            scheduler.release_context_admission(req)
+            req._k31_pp_recompute_prefix = chunks[req.request_id][0] > 0
+        kept_ctx = [req for req in requests if req.request_id not in retry]
+        batch.reset_context_requests(kept_ctx)
         logger.warning(
             "Recomputing PP context prefixes missing from a stage for requests %s", retry
         )
+        whole_batch_rejected = not (kept_ctx or batch.encoder_requests or batch.generation_requests)
+        if whole_batch_rejected and any_deferred is None:
+            any_deferred = any(bool(v) for v in dist.pp_allgather(local_deferred))
+        if whole_batch_rejected and not any_deferred:
+            sync_stalls = getattr(scheduler, "_k31_pp_sync_refusals", 0) + 1
+            limit = int(getattr(scheduler, "_DEADLOCK_STALL_ITERS", 1000) or 1000)
+            if sync_stalls >= limit and rejected_reqs:
+                scheduler._k31_pp_sync_refusals = 0
+                nominee = rejected_reqs[-1]
+                if nominee not in batch.failed_requests:
+                    batch.failed_requests.append(nominee)
+            else:
+                scheduler._k31_pp_sync_refusals = sync_stalls
+        else:
+            scheduler._k31_pp_sync_refusals = 0
+    else:
+        scheduler._k31_pp_sync_refusals = 0
 
 
 def _is_pp_first_claim(req) -> bool:
@@ -450,28 +490,32 @@ def _schedule_pp_context(scheduler, requests, inflight, schedule, proposals):
         #   preserve `prev_stalled` without advancing it yet so a request that
         #   recovers on pass `_DEADLOCK_STALL_ITERS` is not prematurely failed.
         refusal_stalls = getattr(scheduler, "_k31_pp_refusal_stalls", 0)
-        inner_cleared = getattr(scheduler, "_stalled_schedules", None) == 0
-        if inner_cleared:
-            scheduler._stalled_schedules = prev_stalled
-        if (
-            not actual.failed_requests
-            and not has_held_claims
-            and hasattr(scheduler, "_detect_deadlock")
-        ):
-            ticks = (
-                refusal_stalls
-                if proposals
-                else (max(1, refusal_stalls) if inner_cleared else refusal_stalls)
-            )
-            if ticks > 0:
+        cur_stalled = getattr(scheduler, "_stalled_schedules", None)
+        inner_cleared = cur_stalled == 0
+        inner_added = (
+            max(0, int(cur_stalled) - int(prev_stalled))
+            if isinstance(cur_stalled, int) and not inner_cleared
+            else 0
+        )
+        if actual.failed_requests:
+            # Inner scheduler already nominated a terminal failure and reset `_stalled_schedules`.
+            scheduler._k31_pp_refusal_stalls = 0
+        else:
+            if inner_cleared:
+                scheduler._stalled_schedules = prev_stalled
+            if refusal_stalls > 0:
                 scheduler._k31_pp_refusal_stalls = 0
-                for _ in range(ticks):
-                    scheduler._detect_deadlock(requests, inflight, fresh, set(), False)
-                    failed = getattr(scheduler, "_failed_requests", None)
-                    if failed:
-                        if actual.failed_requests is not failed:
-                            actual.failed_requests.extend(failed)
-                        break
+            # Advance deadlock detection at most once per scheduling pass: if the inner
+            # scheduler already ticked for a blocked continuation (`inner_added > 0`),
+            # do not double-count settled refusals on the same pass.
+            need_tick = inner_added == 0 and (
+                refusal_stalls > 0 or (not proposals and inner_cleared and not has_held_claims)
+            )
+            if need_tick and hasattr(scheduler, "_detect_deadlock"):
+                scheduler._detect_deadlock(requests, inflight, fresh, set(), False)
+                failed = getattr(scheduler, "_failed_requests", None)
+                if failed and actual.failed_requests is not failed:
+                    actual.failed_requests.extend(failed)
         if actual.failed_requests and proposals:
             failed_ids = {req.request_id for req in actual.failed_requests}
             kept = []
@@ -1692,6 +1736,8 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
         orig_flush = PyExecutor._flush_pending_transfer_responses
 
         def _k31_pp_handle_executed_batch(self, executed_batch):
+            if not _PP_RUNTIME_CFG["pipeline_overlap"]:
+                return orig_handle_executed_batch(self, executed_batch)
             # Wait for microbatch t's `record_input_copy()` event (~0.1 ms) before mutating
             # any V2 host page table in `_update_v2_context_resources` / `free_resources`.
             if (
@@ -1767,6 +1813,8 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                 num_fitting_requests,
                 wait_for_disagg_gen_transfer_progress,
             )
+            if not _PP_RUNTIME_CFG["pipeline_overlap"]:
+                return out
 
             proposals = tuple(_PP_LOOKAHEAD.get() or ())
             planned = [*scheduled_requests.context_requests, *proposals]
@@ -1818,6 +1866,8 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             return out
 
         def _k31_pp_schedule_and_propagate(self, microbatch_id: int):
+            if not _PP_RUNTIME_CFG["pipeline_overlap"]:
+                return orig_pp_sched_prop(self, microbatch_id)
             # Ensure microbatch t's GPU-side `copyBatchBlockOffsetsToDevice` has finished BEFORE
             # `schedule_request()` on iteration t+1 mutates host page tables.
             if getattr(self, "_is_kv_manager_v2", False) and getattr(self.dist, "has_pp", False):
@@ -1883,6 +1933,8 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
             return ScheduleAction.SCHEDULED, tokens, not last
 
         def _k31_v2_schedule_request(self, active_requests, inflight_request_ids):
+            if not _PP_RUNTIME_CFG["pipeline_overlap"]:
+                return orig_v2_sched_req(self, active_requests, inflight_request_ids)
             forced = getattr(self, "_k31_pp_forced_batch", None)
             if forced is None:
                 if getattr(self, "_k31_pp_votes", None):

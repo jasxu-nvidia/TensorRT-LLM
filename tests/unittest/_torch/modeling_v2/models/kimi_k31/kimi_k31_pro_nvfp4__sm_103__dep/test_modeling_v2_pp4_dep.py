@@ -1177,14 +1177,16 @@ def _rank_pp2_megamoe_online_subgroups(checkpoint_str: str) -> dict:
         with patch.object(dist, "barrier", stage_barrier):
             with MoeLoadBalancerIterContext(manager, True, False):
                 got = experts(x, logits, [rows, rows])
-        assert fenced and torch.equal(got.view(torch.int16), expected.view(torch.int16))
+        same = bool(fenced) and torch.equal(got.view(torch.int16), expected.view(torch.int16))
         before = ws.buckets[0].topk_idx.clone()
         for update in (True, True, True, False):
             with MoeLoadBalancerIterContext(manager, True, update):
                 got = experts(x, logits, [rows, rows])
-            assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
-        assert not torch.equal(ws.buckets[0].topk_idx, before)
-        MPI.COMM_WORLD.Barrier()
+            same = same and torch.equal(got.view(torch.int16), expected.view(torch.int16))
+        same = same and (not torch.equal(ws.buckets[0].topk_idx, before))
+        assert MPI.COMM_WORLD.allreduce(bool(same), op=MPI.LAND), (
+            "PP2 MegaMoE online subgroup parity failed on at least one rank"
+        )
         return {"rank": p.rank, "ok": True}
 
 
@@ -1734,6 +1736,57 @@ def test_pp_first_chunk_downstream_follower_refusal_nominates_and_recovers(monke
             )
     assert delayed_nominated is not None
     assert delayed_nominated <= 2 * sched3._DEADLOCK_STALL_ITERS + 2
+
+    # 4. Two alternating fresh requests with overlapping delayed votes (one-chunk budget per pass):
+    #    while Request A's vote settles as refused, Request B's vote is still in flight
+    #    (has_held_claims=True). Settled refusals must still nominate within bounded passes,
+    #    while allowing a later vote to pass recovers cleanly.
+    sched4 = _FakeScheduler()
+    sched4.max_num_tokens = 64
+    req_a, req_b = _FakeReq(101), _FakeReq(102)
+    two_req_nominated = None
+    for step in range(1, 30):
+        pp_runtime._finish_pp_admissions(sched4)
+        visible = [r for r in (req_a, req_b) if not getattr(r, "_k31_pp_pending", False)]
+        proposals = []
+        out = pp_runtime._schedule_pp_context(sched4, visible, set(), _inner_schedule, proposals)
+        if out.failed_requests:
+            two_req_nominated = step
+            break
+        for p in proposals:
+            p._k31_pp_pending = True
+            sched4._k31_pp_votes.append(
+                (_DelayedVote(1), np.array([0, 0], dtype=np.int64), [(p, (0, 64))])
+            )
+    assert two_req_nominated is not None
+    assert two_req_nominated <= 2 * sched4._DEADLOCK_STALL_ITERS + 3
+
+    # 5. Synchronous _agree_pp_context_reuse path: persistent whole-batch refusal nominates
+    #    terminal failure on pass _DEADLOCK_STALL_ITERS without stalling forever.
+    sched5 = _FakeScheduler()
+    req_sync = _FakeReq(205)
+    sync_nominated = None
+    fake_dist = SimpleNamespace(
+        pp_comm=None,
+        pp_allgather=lambda x: ([x, [205]] if isinstance(x, list) else [x, False]),
+    )
+    for step in range(1, 15):
+        batch = SimpleNamespace(
+            context_requests=[req_sync],
+            encoder_requests=[],
+            generation_requests=[],
+            failed_requests=[],
+            _k31_reused_ctx=(205,),
+            _k31_ctx_chunks={205: (0, 64, ())},
+            _k31_admission_refused=(),
+        )
+        batch.reset_context_requests = lambda keep, b=batch: setattr(b, "context_requests", keep)
+        pp_runtime._agree_pp_context_reuse(sched5, batch, fake_dist)
+        if batch.failed_requests:
+            sync_nominated = step
+            assert batch.failed_requests == [req_sync]
+            break
+    assert sync_nominated == sched5._DEADLOCK_STALL_ITERS
 
 
 @pytest.mark.cpu_only

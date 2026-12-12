@@ -3021,6 +3021,9 @@ def _resolve_kimi_situ_betas(cfg: Any) -> tuple[float, float]:
     return float(situ_beta), float(situ_linear_beta)
 
 
+K31KdaLayer = K31KDALinearAttention
+
+
 # ---------------------------------------------------------------------------
 # Config helpers.
 # ---------------------------------------------------------------------------

@@ -68,6 +68,12 @@ _LATENT_DTYPES = {"fp8": DataType.FP8, "auto": DataType.BF16}
 
 
 def _sparse_config(indexer_k_dtype="fp8") -> DeepSeekSparseAttentionConfig:
+    if (
+        indexer_k_dtype == "fp4"
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] < 10
+    ):
+        pytest.skip("FP4 DSA indexer keys require Blackwell (SM >= 100)")
     return DeepSeekSparseAttentionConfig(
         index_n_heads=4, index_head_dim=128, index_topk=64, indexer_k_dtype=indexer_k_dtype
     )
