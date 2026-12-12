@@ -266,7 +266,7 @@ def test_pp_pending_admissions_leave_continuations_runnable():
 
         assert op == MPI.MIN
         assert buffer.dtype == np.int64
-        assert np.array_equal(buffer, [156487, 0, 1, 1])
+        assert np.array_equal(buffer, [156487, 0, 1, 1, 1])
         buffer[1] = np.iinfo(np.int64).max
         buffer[3] = 0
         return vote
@@ -1787,6 +1787,110 @@ def test_pp_first_chunk_downstream_follower_refusal_nominates_and_recovers(monke
             assert batch.failed_requests == [req_sync]
             break
     assert sync_nominated == sched5._DEADLOCK_STALL_ITERS
+
+    # 6. Follower deferred-reclaim hold in async vote: when a follower holds pages for an
+    #    in-flight send (`positions[2*n] == 0`), refusals must NOT accumulate stalls or fail a
+    #    healthy request; once the follower hold clears and the vote succeeds, the request runs.
+    sched6 = _FakeScheduler()
+    req_hold = _FakeReq(301)
+    ran_after_hold = False
+    for step in range(1, 20):
+        pp_runtime._finish_pp_admissions(sched6)
+        proposals = []
+        out = pp_runtime._schedule_pp_context(sched6, [req_hold], set(), _inner_schedule, proposals)
+        assert not out.failed_requests, f"prematurely failed during follower hold on pass {step}"
+        if out.context_requests == [req_hold]:
+            ran_after_hold = True
+            break
+        assert proposals == [req_hold]
+        if step <= sched6._DEADLOCK_STALL_ITERS + 3:
+            # Follower refuses with deferred_reclaim=True (trailing flag 0).
+            pos_buf = np.array([0, 0, 0], dtype=np.int64)
+        else:
+            # Hold clears and vote succeeds.
+            pos_buf = np.array([0, 1, 1], dtype=np.int64)
+        sched6._k31_pp_votes.append((_FakeVote(), pos_buf, [(req_hold, (0, 64))]))
+    assert ran_after_hold is True
+
+    # 7. Non-chunked fallback (`_schedule_pp_fallback`): persistent follower refusal nominates
+    #    within `_DEADLOCK_STALL_ITERS` passes (withdrawing the nominee from context_requests and
+    #    releasing admission), while accepting on pass 3 recovers cleanly.
+    def _nonchunked_schedule(scheduler, active, inflight):
+        scheduler._failed_requests = []
+        scheduler._stalled_schedules = 0
+        return SchedulerOutput(
+            encoder_requests=[],
+            context_requests=list(active),
+            generation_requests=[],
+            paused_requests=[],
+            recompute_paused_requests=[],
+            failed_requests=scheduler._failed_requests,
+            fitting_disagg_gen_init_requests=[],
+            num_fitting_requests=len(active),
+        )
+
+    sched7 = _FakeScheduler()
+    req_nc = _FakeReq(401)
+    nc_nominated = None
+    for step in range(1, 20):
+        pp_runtime._finish_pp_admissions(sched7)
+        out = pp_runtime._schedule_pp_fallback(sched7, [req_nc], set(), _nonchunked_schedule)
+        if out.failed_requests:
+            nc_nominated = step
+            assert out.failed_requests == [req_nc]
+            assert out.context_requests == []
+            assert req_nc.request_id in sched7.released
+            break
+        assert out.context_requests == [req_nc]
+        sched7._k31_pp_votes.append(
+            (_FakeVote(), np.array([0, 0, 1], dtype=np.int64), [(req_nc, (0, 64))])
+        )
+    assert nc_nominated == sched7._DEADLOCK_STALL_ITERS + 1
+
+    sched8 = _FakeScheduler()
+    req_nc_ok = _FakeReq(402)
+    nc_recovered = False
+    for step in range(1, 10):
+        pp_runtime._finish_pp_admissions(sched8)
+        out = pp_runtime._schedule_pp_fallback(sched8, [req_nc_ok], set(), _nonchunked_schedule)
+        assert not out.failed_requests
+        if getattr(req_nc_ok, "_k31_pp_reserved_chunk", None) is not None:
+            nc_recovered = True
+            assert out.context_requests == [req_nc_ok]
+            break
+        vote_ok = 1 if step == 3 else 0
+        sched8._k31_pp_votes.append(
+            (_FakeVote(), np.array([0, vote_ok, 1], dtype=np.int64), [(req_nc_ok, (0, 64))])
+        )
+    assert nc_recovered is True
+
+
+@pytest.mark.cpu_only
+def test_pp_send_kv_async_excludes_nonfinite_logits_requests(monkeypatch):
+    """`_k31_send_kv_async` must preserve #23582's filter excluding `py_nonfinite_logits=True`
+    requests from `send_completed_context` while still forwarding all rows to connector saves."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.common import (
+        pp_runtime,
+    )
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    monkeypatch.setenv("TRTLLM_K31_PP_PIPELINE_OVERLAP", "1")
+    monkeypatch.setenv("TRTLLM_K31_PP_DEDUP_CTX_REAP", "1")
+    pp_runtime.install_pp_disagg_pipeline_overlap_hooks()
+
+    sent, saved = [], []
+    fake_exec = SimpleNamespace(
+        dist=SimpleNamespace(pp_size=2),
+        disagg=SimpleNamespace(send_completed_context=lambda reqs: sent.append(list(reqs))),
+        _save_kv_to_connector_async=lambda reqs: saved.append(list(reqs)),
+    )
+    healthy = SimpleNamespace(request_id=1, py_nonfinite_logits=False)
+    failed = SimpleNamespace(request_id=2, py_nonfinite_logits=True)
+    PyExecutor._send_kv_async(fake_exec, [healthy, failed])
+
+    assert sent == [[healthy]]
+    assert saved == [[healthy, failed]]
 
 
 @pytest.mark.cpu_only
